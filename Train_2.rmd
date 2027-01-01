@@ -14,192 +14,92 @@ output:
     highlight: tango
 ---
 
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+```
+
 # load libraries and setup parallel processing
 ```{r}
 library(tidyverse)
 library(caret)
-library(themis)
 library(doParallel)
-library(parallel)
+library(pROC)
+source("pulihkan_desimal.R")
+source("praproses.R")
 
-gc() # Clear RAM
-cores <- parallel::detectCores()
-cl <- makePSOCKcluster(cores - 1)
+cl <- makePSOCKcluster(min(6, parallel::detectCores() - 1))
 registerDoParallel(cl)
 ```
 
 # Load dataset A
+
+Titik desimal pada `emp.var.rate`, `cons.price.idx`, `cons.conf.idx`, dan `nr.employed` hilang di file CSV (misalnya 93.2 tersimpan sebagai `932`). `baca_data_bank()` memulihkannya dan menambahkan tahun kampanye yang sebenarnya; rinciannya ada di `pulihkan_desimal.R`.
+
 ```{r}
-df <- read.csv("dataset_A.csv", stringsAsFactors = TRUE)
+df <- baca_data_bank("dataset_A.csv")
+df %>% distinct(year, month, emp.var.rate, cons.price.idx, cons.conf.idx, nr.employed) %>% head()
 ```
 
 # Data Cleaning & Feature Engineering
+
+- Baris duplikat dihapus.
+- `unknown` dipertahankan sebagai kategori. Sekitar seperempat baris di Dataset A dan B memuatnya, dan baris Dataset B tidak boleh dibuang.
+- Kategori `basic.*` digabung, `pdays` menjadi indikator `previous_contact`, dan `duration` dibuang karena baru diketahui setelah telepon selesai.
+
 ```{r}
-df_clean <- df %>%
-  # Hapus error pada cons.price.idx (yang mendekati 0)
-  filter(cons.price.idx > 1000) %>% 
-  # Filter campaign yang terlalu ekstrem (di atas Q3 + 1.5*IQR)
-  group_by(y) %>%
-  mutate(
-    up_campaign = quantile(campaign, 0.75) + 1.5 * IQR(campaign)
-  ) %>%
-  filter(campaign <= up_campaign) %>%
-  ungroup() %>%
-  select(-up_campaign) %>%
-  # Hapus baris duplikat (tak ada ID unik, jadi kita hapus duplikat berdasarkan semua kolom)
-  distinct() %>%
-  # Handle 'unknown' dalam text (Ubah jadi NA, lalu hapus barisnya)
-  mutate(across(where(is.factor), ~na_if(as.character(.), "unknown"))) %>%
-  drop_na() %>%
-  # Gabungkan kategori edukasi 'basic' agar fitur tidak terlalu pecah
-  mutate(education = ifelse(grepl("basic", education), "basic", education)) %>%
-  # Handle nilai 999 pada pdays menjadi indikator biner (1/0)
-  mutate(
-    previous_contact = ifelse(pdays != 999, 1, 0),
-    previous_contact = as.factor(previous_contact)
-  ) %>%
-  select(-pdays) %>%
-  # Convert target (y) menjadi factor
-  mutate(y = as.factor(y)) %>%
-  # Extract fitur Tahun dari kondisi makroekonomi
-  mutate(year = case_when(
-    emp.var.rate > 0 ~ 2008,
-    emp.var.rate <= 0 & emp.var.rate > -2 ~ 2009,
-    emp.var.rate <= -2 ~ 2010
-  )) %>%
-  mutate(year = as.factor(year)) %>%
-  # Ubah kolom karakter menjadi factor kembali
-  mutate(across(where(is.character), as.factor)) %>%
-  # Cegah Data Leakage
-  select(-duration)
-```
-
-
-# Plot Distribusi atau Boxplot Setelah Penanganan Outlier
-```{r}
-# Identify
-numeric_vars <- c("age", "campaign", "emp.var.rate", "cons.price.idx")
-
-# Reshape
-p_box <- df_clean %>%
-  select(all_of(numeric_vars)) %>%
-  pivot_longer(everything(), names_to = "Variable", values_to = "Value") %>%
-  ggplot(aes(x = Variable, y = Value, fill = Variable)) +
-  geom_boxplot(alpha = 0.7, outlier.color = "red", outlier.shape = 1) +
-  # INI KUNCINYA:
-  facet_wrap(~Variable, scales = "free") + 
-  theme_minimal() +
-  labs(title = "Boxplot Variabel Numerik (Skala Terpisah)",
-       subtitle = "Visualisasi sebaran data per variabel",
-       x = NULL, y = "Nilai") +
-  theme(legend.position = "none",
-        strip.text = element_text(face = "bold")) # Mempertebal nama variabel
-
-# Density Plot untuk melihat normalitas/distribusi
-p_density <- df_clean %>%
-  select(all_of(numeric_vars)) %>%
-  pivot_longer(everything(), names_to = "Variable", values_to = "Value") %>%
-  ggplot(aes(x = Value, fill = Variable)) +
-  geom_density(alpha = 0.5) +
-  facet_wrap(~Variable, scales = "free") +
-  theme_minimal() +
-  labs(title = "Distribusi Kepadatan (Density Plot)",
-       subtitle = "Melihat bentuk distribusi setelah preprocessing",
-       x = "Nilai", y = "Density") +
-  theme(legend.position = "none")
-
-# Tampilkan Plot
-print(p_box)
-print(p_density)
-```
-
-# Dummy Encoding & Reduksi Dimensi
-```{r}
-# Dummy Encoding
-dummies <- dummyVars(~ ., data = df_clean %>% select(-y))
-df_transformed <- as.data.frame(predict(dummies, newdata = df_clean))
-df_transformed$y <- df_clean$y
-
-# Hapus Kolom Near-Zero Variance
-nzv_cols <- nearZeroVar(df_transformed)
-if(length(nzv_cols) > 0) {
-  df_transformed <- df_transformed[, -nzv_cols]
-  cat("\n[INFO] Menghapus", length(nzv_cols), "kolom NZV.\n")
-}
-
-# Hapus Multikolinearitas (Korelasi > 0.90)
-corr_matrix <- cor(df_transformed %>% select(where(is.numeric)))
-highlyCorDescr <- findCorrelation(corr_matrix, cutoff = 0.90)
-
-if(length(highlyCorDescr) > 0) {
-  df_transformed <- df_transformed[, -highlyCorDescr]
-  cat("\n[INFO] Menghapus", length(highlyCorDescr), "kolom karena multikolinearitas.\n")
-}
-```
-
-# Tabel Data Setelah Encoding
-```{r}
-library(kableExtra)
-# 10 baris pertama
-df_sample <- head(df_transformed, 10)
-
-# tabel
-knitr::kable(
-  df_sample, 
-  caption = "Cuplikan Data Setelah Dummy Encoding dan Reduksi Dimensi (10 Baris Pertama)",
-  align = "c"
-) %>%
-  kableExtra::kable_styling(
-    bootstrap_options = c("striped", "hover", "condensed", "responsive"),
-    full_width = FALSE,
-    position = "center"
-  )
+df_clean <- df %>% distinct() %>% siapkan_fitur()
+df_clean <- samakan_level(df_clean, df_clean)
+df_clean$y <- factor(df_clean$y, levels = c("no", "yes"))
+cat("Baris awal:", nrow(df), "| setelah duplikat dihapus:", nrow(df_clean), "\n")
 ```
 
 # Splitting Data
+
+Data dibagi **sebelum** aturan praproses dihitung: latih 60%, validasi 20% (memilih threshold dan model), dan uji 20% (dinilai sekali di akhir).
+
 ```{r}
-# Split Data (80% Train, 20% Validasi)
-set.seed(16)
-train_index <- createDataPartition(df_transformed$y, p = 0.8, list = FALSE)
-train_set <- df_transformed[train_index, ]
-valid_set <- df_transformed[-train_index, ]
+bagian <- bagi_data(df_clean$y)
+yes <- lapply(bagian, function(i) df_clean$y[i] == "yes")
+data.frame(Baris = sapply(bagian, length), Proporsi_yes = round(sapply(yes, mean), 4))
 ```
 
-# Bar Chart Perbandingan Kelas
+# Dummy Encoding & Reduksi Dimensi
+
+Batas pencilan `campaign`, kolom near-zero variance, dan kolom berkorelasi > 0,90 hanya dihitung dari data latih. Nilai `campaign` di atas batas dipangkas ke batas itu, bukan dibuang, dan batasnya tidak bergantung pada target `y`.
+
 ```{r}
-# Buat dataset simulasi hasil downsampling untuk plot
-set.seed(16)
-x_plot <- train_set[, names(train_set) != "y"]
-y_plot <- train_set$y
-train_downsampled_obj <- downSample(x = x_plot, y = y_plot)
+aturan <- buat_praproses(df_clean[bagian$latih, ])
+x <- lapply(bagian, function(i) terapkan_praproses(aturan, df_clean[i, ]))
+x_train <- x$latih
+y_train <- df_clean$y[bagian$latih]
 
-# Hitung distribusinya
-train_dist <- as.data.frame(table(train_downsampled_obj$Class)) %>% 
-  mutate(Dataset = "Train (Simulasi Downsampled)")
+cat("Batas campaign:", aturan$batas_campaign, "\n")
+cat("Kolom NZV dibuang:", length(aturan$nzv), "\n")
+cat("Kolom berkorelasi tinggi dibuang:", paste(aturan$korelasi_tinggi, collapse = ", "), "\n")
+cat("Jumlah fitur akhir:", ncol(x_train), "\n")
+```
 
-valid_dist <- as.data.frame(table(valid_set$y)) %>% 
-  mutate(Dataset = "Validation (Original/Imbalanced)")
-
-# Gabungkan dan Plot ulang
-plot_data <- rbind(train_dist, valid_dist)
-colnames(plot_data) <- c("Class", "Frequency", "Dataset")
-
-ggplot(plot_data, aes(x = Class, y = Frequency, fill = Class)) +
-  geom_bar(stat = "identity", color = "black", alpha = 0.8) +
-  facet_wrap(~Dataset, scales = "free_y") +
-  geom_text(aes(label = Frequency), vjust = -0.2, fontface = "bold") +
-  scale_fill_manual(values = c("no" = "tomato", "yes" = "springgreen4")) +
+# Plot Distribusi Variabel Numerik
+```{r}
+numeric_vars <- c("age", "campaign", "emp.var.rate", "cons.price.idx")
+df_clean[bagian$latih, numeric_vars] %>%
+  mutate(campaign = pmin(campaign, aturan$batas_campaign)) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Value") %>%
+  ggplot(aes(x = Variable, y = Value, fill = Variable)) +
+  geom_boxplot(alpha = 0.7, outlier.color = "red", outlier.shape = 1) +
+  facet_wrap(~Variable, scales = "free") +
   theme_minimal() +
-  labs(title = "Perbandingan Distribusi Kelas Target",
-       subtitle = "Menampilkan bagaimana model 'melihat' data saat training",
-       x = "Keputusan Deposito (y)", y = "Jumlah Observasi")
+  labs(title = "Boxplot Variabel Numerik Data Latih (Skala Terpisah)", x = NULL, y = "Nilai") +
+  theme(legend.position = "none", strip.text = element_text(face = "bold"))
 ```
 
 # Setup Train Control dengan Downsampling
 ```{r}
+set.seed(16)
+lipatan <- createFolds(y_train, k = 5, returnTrain = TRUE) # sama untuk semua model
 train_control <- trainControl(
   method = 'cv',
-  number = 5,
+  index = lipatan,
   classProbs = TRUE,
   summaryFunction = twoClassSummary,
   sampling = "down",
@@ -210,8 +110,6 @@ train_control <- trainControl(
 # Multi-model Training
 ```{r}
 models_list <- list()
-x_train <- train_set[, names(train_set) != "y"]
-y_train <- train_set$y
 base_preprocess <- c("center", "scale")
 
 # 1. RPART (Decision Tree)
@@ -236,7 +134,7 @@ cat("Selesai dalam", round(t_rf["elapsed"], 2), "detik\n")
 cat("SVM (svmRadial)")
 t_svm <- system.time({
   set.seed(16)
-  models_list$svmRadial <- train(x = x_train, y = y_train, method = 'svmRadial', metric = 'ROC', trControl = train_control, preProcess = base_preprocess, tuneLength = 2, prob.model = TRUE)
+  models_list$svmRadial <- train(x = x_train, y = y_train, method = 'svmRadial', metric = 'ROC', trControl = train_control, preProcess = base_preprocess, tuneLength = 2)
 })
 cat("Selesai dalam", round(t_svm["elapsed"], 2), "detik\n")
 
@@ -277,302 +175,132 @@ total_waktu <- t_rpart["elapsed"] + t_rf["elapsed"] + t_svm["elapsed"] + t_nnet[
 cat("\n=== Training Keseluruhan Selesai dalam", round(total_waktu / 60, 2), "menit ===\n")
 ```
 
-# Optimalisasi Threshold
+# Pemilihan Threshold dan Model (Data Validasi)
+
+Threshold tiap model dipilih dengan memaksimalkan F1 di data validasi. Model dengan F1 validasi tertinggi menjadi model terpilih. Data uji belum dipakai di tahap ini.
+
 ```{r}
-thresholds <- seq(0.15, 0.95, by = 0.01)
-best_th_list <- list()
-actual_yes <- valid_set$y == 'yes'
+prob <- lapply(models_list, function(m) lapply(x[c("validasi", "uji")], function(d)
+  predict(m, newdata = d, type = "prob")[, "yes"]))
+stopifnot(!anyNA(unlist(prob)))
 
-for(mn in names(models_list)) {
-  probs_valid <- tryCatch({
-    predict(models_list[[mn]], newdata = valid_set, type = 'prob')[, 'yes']
-  }, error = function(e) { return(rep(0, length(actual_yes))) })
+hasil_validasi <- bind_rows(lapply(names(prob), function(m) cbind(
+  Model = m,
+  hitung_metrik(prob[[m]]$validasi, yes$validasi, cari_threshold(prob[[m]]$validasi, yes$validasi))
+))) %>% arrange(desc(F1))
+knitr::kable(hasil_validasi, digits = 4, caption = "Data validasi")
 
-  if(any(is.na(probs_valid))) probs_valid[is.na(probs_valid)] <- 0
-
-  f1_max <- 0
-  best_th <- 0.5
-
-  for(th in thresholds) {
-    pred_yes <- probs_valid >= th
-    tp <- sum(pred_yes & actual_yes, na.rm = TRUE)
-    fp <- sum(pred_yes & !actual_yes, na.rm = TRUE)
-    fn <- sum(!pred_yes & actual_yes, na.rm = TRUE)
-
-    prec <- ifelse((tp + fp) == 0, 0, tp / (tp + fp))
-    rec <- ifelse((tp + fn) == 0, 0, tp / (tp + fn))
-    f1_val <- ifelse((prec + rec) == 0, 0, 2 * (prec * rec) / (prec + rec))
-
-    if(is.na(f1_val)) f1_val <- 0
-    if(f1_val > f1_max) { f1_max <- f1_val; best_th <- th }
-  }
-  best_th_list[[mn]] <- data.frame(Model = mn, Best_Threshold = best_th, F1 = f1_max)
-}
-
-results_opt <- dplyr::bind_rows(best_th_list) %>% arrange(desc(F1))
+model_terpilih <- hasil_validasi$Model[1]
+runner_up <- hasil_validasi$Model[2]
+thr <- setNames(hasil_validasi$Threshold, hasil_validasi$Model)
+cat("Model terpilih:", model_terpilih, "| Threshold:", thr[[model_terpilih]], "\n")
 ```
 
-# Evaluasi & Winning Model
+# Evaluasi Akhir (Data Uji)
+
+Model dan threshold sudah dikunci. Angka di bawah inilah yang dilaporkan sebagai performa model. Model lain ditampilkan sebagai pembanding, bukan untuk memilih ulang.
+
 ```{r}
-eval_results_custom <- list()
-actual_y <- valid_set$y
+hasil_uji <- bind_rows(lapply(hasil_validasi$Model, function(m) cbind(
+  Model = m, hitung_metrik(prob[[m]]$uji, yes$uji, thr[[m]]),
+  ROC_AUC = as.numeric(auc(roc(yes$uji, prob[[m]]$uji, quiet = TRUE)))
+)))
+knitr::kable(hasil_uji, digits = 4, caption = "Data uji")
 
-for(i in 1:nrow(results_opt)) {
-  mn <- results_opt$Model[i]
-  opt_th <- results_opt$Best_Threshold[i]
-
-  probs_valid <- tryCatch({
-    p <- predict(models_list[[mn]], newdata = valid_set, type = 'prob')
-    if(!is.null(dim(p)) && "yes" %in% colnames(p)) { p[, 'yes'] } else { rep(0, length(actual_y)) }
-  }, error = function(e) { rep(0, length(actual_y)) })
-
-  if(length(probs_valid) != length(actual_y)) probs_valid <- rep(0, length(actual_y))
-  probs_valid[is.na(probs_valid)] <- 0
-
-  pred_custom <- ifelse(probs_valid >= opt_th, "yes", "no")
-  pred_custom_factor <- factor(pred_custom, levels = c("no", "yes"))
-  actual_factor <- factor(actual_y, levels = c("no", "yes"))
-
-  # mode = "everything" untuk memunculkan Precision dan Specificity
-  cm <- confusionMatrix(pred_custom_factor, actual_factor, positive = "yes", mode = "everything")
-
-  # Memasukkan semua metrik ke dalam dataframe
-  eval_results_custom[[mn]] <- data.frame(
-    Model = mn,
-    Optimal_Threshold = opt_th,
-    Accuracy = cm$overall["Accuracy"],
-    Precision = cm$byClass["Precision"],
-    Sensitivity_Recall = cm$byClass["Sensitivity"],
-    Specificity = cm$byClass["Specificity"],
-    F1_Score = cm$byClass["F1"]
-  )
-}
-
-# Menggabungkan hasil dan mengurutkan berdasarkan F1-Score tertinggi
-eval_df_custom <- dplyr::bind_rows(eval_results_custom) %>% arrange(desc(F1_Score))
-
-# Merapikan tampilan dengan menghapus rownames bawaan
-rownames(eval_df_custom) <- NULL
-
-# tabel lengkap
-print(eval_df_custom)
-
-# juara sejati
-true_best_model <- eval_df_custom$Model[1]
-true_best_th <- eval_df_custom$Optimal_Threshold[1]
-cat('\nJUARA SEJATI:', true_best_model, '| F1-Score:', round(eval_df_custom$F1_Score[1], 4), '| Threshold:', true_best_th, '\n')
+akhir <- hasil_uji[hasil_uji$Model == model_terpilih, ]
+ci <- bootstrap_f1(prob[[model_terpilih]]$uji, thr[[model_terpilih]],
+                   prob[[runner_up]]$uji, thr[[runner_up]], yes$uji)
+berbeda <- ci["selisih", 1] > 0 || ci["selisih", 2] < 0
 ```
+
+Model `r model_terpilih` mencapai F1 **`r sprintf("%.3f", akhir$F1)`** di data uji (interval bootstrap 95%: `r sprintf("%.3f sampai %.3f", ci["a", 1], ci["a", 2])`). Dari nasabah yang diprediksi "yes", `r round(100 * akhir$Precision)`% benar, dan model menemukan `r round(100 * akhir$Recall)`% dari seluruh nasabah "yes".
+
+Selisih F1 dengan peringkat kedua (`r runner_up`) memiliki interval `r sprintf("%.3f sampai %.3f", ci["selisih", 1], ci["selisih", 2])`. `r if (berbeda) "Interval ini tidak memuat nol." else "Interval ini memuat nol, jadi keunggulan model terpilih belum bisa dibedakan dari kebetulan."`
+
+Akurasi bukan patokan yang baik di sini: menebak "no" untuk semua nasabah sudah menghasilkan akurasi `r sprintf("%.1f%%", 100 * mean(!yes$uji))`.
 
 # Visualisasi Evaluasi Model
 
-## Visualisasi Perbandingan Performa Model
+## F1 Validasi dan Uji per Model
 ```{r}
-plot_eval <- eval_df_custom %>%
-  drop_na(F1_Score) %>%
-  dplyr::select(Model, Accuracy, F1_Score) %>%
-  tidyr::pivot_longer(cols = c(Accuracy, F1_Score), 
-                      names_to = "Metric", 
-                      values_to = "Value")
-
-# Plotting
-p_compare <- ggplot(plot_eval, aes(x = reorder(Model, Value), y = Value, fill = Metric)) +
-  geom_bar(stat = "identity", position = "dodge", alpha = 0.9, color = "white") +
-  coord_flip(ylim = c(0, 1.1)) + 
-  scale_fill_manual(values = c("Accuracy" = "grey70", "F1_Score" = "dodgerblue4")) +
-  geom_text(aes(label = round(Value, 3)), 
-            position = position_dodge(width = 0.9), 
-            hjust = -0.1, size = 3.5, fontface = "bold") +
+bind_rows(Validasi = hasil_validasi, Uji = hasil_uji, .id = "Data") %>%
+  ggplot(aes(x = reorder(Model, F1), y = F1, fill = Data)) +
+  geom_col(position = "dodge", alpha = 0.9) +
+  geom_text(aes(label = round(F1, 3)), position = position_dodge(width = 0.9), hjust = -0.1, size = 3.5) +
+  coord_flip(ylim = c(0, 0.7)) +
+  scale_fill_manual(values = c(Validasi = "grey70", Uji = "dodgerblue4")) +
   theme_minimal() +
-  labs(title = "Perbandingan Akurasi vs F1-Score antar Model",
-       subtitle = "Model diurutkan berdasarkan performa terbaik (F1-Score)",
-       x = "Model Algoritma", y = "Score (0 - 1)") +
-  theme(legend.position = "bottom",
-        axis.text.y = element_text(face = "bold", size = 11))
-
-print(p_compare)
+  labs(title = "F1 di Data Validasi dan Data Uji", x = NULL, y = "F1") +
+  theme(legend.position = "bottom")
 ```
 
-## Optimalisasi Treshold
+## Precision, Recall, dan F1 terhadap Threshold
 ```{r}
-# Mengambil probabilitas prediksi dari model juara pada data validasi
-final_model <- models_list[[true_best_model]]
-probs_valid <- predict(final_model, newdata = valid_set, type = 'prob')[, 'yes']
-actual_yes <- valid_set$y == 'yes'
-
-# Kalkulasi ulang metrik untuk plotting
-metrics_list <- list()
-for(th in seq(0.30, 0.85, by = 0.02)) {
-  pred_yes <- probs_valid >= th
-  tp <- sum(pred_yes & actual_yes, na.rm = TRUE)
-  fp <- sum(pred_yes & !actual_yes, na.rm = TRUE)
-  fn <- sum(!pred_yes & actual_yes, na.rm = TRUE)
-  prec <- ifelse((tp + fp) == 0, 0, tp / (tp + fp))
-  rec <- ifelse((tp + fn) == 0, 0, tp / (tp + fn))
-  f1_val <- ifelse((prec + rec) == 0, 0, 2 * (prec * rec) / (prec + rec))
-  metrics_list[[length(metrics_list) + 1]] <- data.frame(
-    Threshold = th, Precision = prec, Sensitivity = rec, F1_Score = f1_val
-  )
-}
-metrics_df <- dplyr::bind_rows(metrics_list)
-
-# Reshape data untuk ggplot
-metrics_long <- metrics_df %>%
-  pivot_longer(cols = c(Precision, Sensitivity, F1_Score), names_to = "Metric", values_to = "Value")
-
-# Buat Plot
-p_opt <- ggplot(metrics_long, aes(x = Threshold, y = Value, color = Metric)) +
-  geom_line(size = 1) +
-  geom_point(size = 2) +
-  geom_vline(xintercept = true_best_th, linetype = "dashed", color = "black", size = 1) +
-  annotate("text", x = true_best_th + 0.01, y = 0.8, label = paste("Optimal:", true_best_th), hjust = 0, fontface = "bold") +
+bind_rows(lapply(seq(0.05, 0.95, by = 0.01), function(t)
+  hitung_metrik(prob[[model_terpilih]]$validasi, yes$validasi, t))) %>%
+  select(Threshold, Precision, Recall, F1) %>%
+  pivot_longer(-Threshold, names_to = "Metric", values_to = "Value") %>%
+  drop_na() %>%
+  ggplot(aes(x = Threshold, y = Value, color = Metric)) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = thr[[model_terpilih]], linetype = "dashed") +
   theme_minimal() +
-  labs(title = paste("Threshold Optimization Plot (", true_best_model, ")", sep=""),
-       subtitle = "Pergerakan F1-Score, Sensitivity, dan Precision",
-       x = "Probability Threshold", y = "Score") +
+  labs(title = paste0("Pemilihan Threshold di Data Validasi (", model_terpilih, ")"), y = "Skor") +
   scale_color_brewer(palette = "Set1")
-
-print(p_opt)
 ```
 
-## ROC/AUC
+## ROC/AUC (Data Uji)
 ```{r}
-library(pROC)
-
-# Ambil probabilitas dari model juara (Random Forest)
-final_model <- models_list[[true_best_model]]
-probs_valid <- predict(final_model, newdata = valid_set, type = 'prob')[, 'yes']
-
-# Buat objek ROC
-roc_obj <- roc(valid_set$y, probs_valid, levels = c("no", "yes"))
-auc_val <- auc(roc_obj)
-
-# Plot Kurva ROC
-plot(roc_obj, main = paste("ROC Curve -", true_best_model), 
-     col = "#1f77b4", lwd = 3, 
-     print.auc = TRUE, 
-     auc.polygon = TRUE, 
-     grid = TRUE,
-     auc.polygon.col = "#d3d3d355")
+plot(roc(yes$uji, prob[[model_terpilih]]$uji, quiet = TRUE),
+     main = paste("ROC Curve -", model_terpilih), col = "#1f77b4", lwd = 3, print.auc = TRUE)
 ```
 
-## Heatmap Confusion Matrix
+## Confusion Matrix (Data Uji)
 ```{r}
-# Terapkan threshold pemenang
-pred_custom <- ifelse(probs_valid >= true_best_th, "yes", "no")
-pred_custom_factor <- factor(pred_custom, levels = c("no", "yes"))
-actual_factor <- factor(valid_set$y, levels = c("no", "yes"))
-
-cm <- confusionMatrix(pred_custom_factor, actual_factor, positive = "yes")
-cm_table <- as.data.frame(cm$table)
-
-p_cm <- ggplot(data = cm_table, aes(x = Reference, y = Prediction)) +
-  geom_tile(aes(fill = Freq), color = "white") +
+cm_table <- as.data.frame(table(
+  Prediksi = ifelse(prob[[model_terpilih]]$uji >= thr[[model_terpilih]], "yes", "no"),
+  Aktual = ifelse(yes$uji, "yes", "no")))
+ggplot(cm_table, aes(x = Aktual, y = Prediksi, fill = Freq)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = Freq), fontface = "bold", size = 6,
+            color = ifelse(cm_table$Freq > max(cm_table$Freq) * 0.4, "white", "black")) +
   scale_fill_gradient(low = "lightblue", high = "dodgerblue4") +
-  geom_text(aes(label = Freq), vjust = 0.5, fontface = "bold", 
-            color = ifelse(cm_table$Freq > (max(cm_table$Freq)*0.4), "white", "black"), size = 6) +
   theme_minimal() +
-  labs(title = paste("Confusion Matrix Heatmap (Threshold ", true_best_th, ")", sep=""),
-       subtitle = "Evaluasi pada Validation Set",
-       x = "Actual Class (Reference)",
-       y = "Predicted Class") +
-  theme(axis.text = element_text(size = 12),
-        axis.title = element_text(size = 14, face = "bold"))
-
-print(p_cm)
+  labs(title = paste0("Confusion Matrix Data Uji (Threshold ", thr[[model_terpilih]], ")"))
 ```
 
 ## Variable Importance Plot
 ```{r}
-library(gbm)
-
-# Hitung Tingkat Kepentingan Fitur dari model juara
-var_imp_model <- varImp(final_model, scale = TRUE)
-
-imp_df <- as.data.frame(var_imp_model$importance)
-imp_df$Feature <- rownames(imp_df)
-
-# Ekstrak nama kolom metrik
-metric_col <- names(imp_df)[1]
-
-# Ambil Top 15 Fitur 
-imp_top15 <- imp_df %>%
-  arrange(desc(!!sym(metric_col))) %>%
-  head(15)
-
-p_varimp <- ggplot(imp_top15, aes(x = reorder(Feature, !!sym(metric_col)), y = !!sym(metric_col))) +
-  geom_col(fill = "steelblue", color = "black", alpha = 0.8) +
-  coord_flip() + 
+imp_df <- varImp(models_list[[model_terpilih]], scale = TRUE)$importance
+imp_df <- data.frame(Feature = rownames(imp_df), Importance = imp_df[[1]])
+imp_df %>% slice_max(Importance, n = 15) %>%
+  ggplot(aes(x = reorder(Feature, Importance), y = Importance)) +
+  geom_col(fill = "steelblue", alpha = 0.8) +
+  coord_flip() +
   theme_minimal() +
-  labs(title = paste("Top 15 Variable Importance (", true_best_model, ")", sep=""),
-       subtitle = "Fitur paling berpengaruh terhadap prediksi target",
-       x = "Fitur (Variabel)",
-       y = "Tingkat Kepentingan (Importance Score)") +
-  theme(axis.text.y = element_text(size = 10, face = "bold"))
-
-print(p_varimp)
+  labs(title = paste0("Top 15 Variable Importance (", model_terpilih, ")"), x = NULL)
 ```
 
-# Alignment dengan Dataset B & Final predict
+# Prediksi Dataset B
+
+Dataset B melewati aturan praproses dan threshold yang sama dengan data uji.
+
 ```{r}
-df_B <- read.csv("dataset_B.csv", stringsAsFactors = TRUE)
+df_B <- baca_data_bank("dataset_B.csv")
+x_B <- terapkan_praproses(aturan, samakan_level(siapkan_fitur(df_B), df_clean))
+prob_B <- predict(models_list[[model_terpilih]], newdata = x_B, type = "prob")[, "yes"]
 
-df_B_clean <- df_B %>%
-  # Ubah unknown menjadi NA
-  mutate(across(where(is.factor), ~na_if(as.character(.), "unknown"))) %>%
-  # Lakukan transformasi lainnya yang sama persis di Dataset A
-  mutate(education = ifelse(grepl("basic", as.character(education)), "basic", as.character(education))) %>%
-  mutate(
-    previous_contact = ifelse(pdays != 999, 1, 0),
-    previous_contact = as.factor(previous_contact)
-  ) %>%
-  select(-pdays) %>%
-  mutate(year = case_when(
-    emp.var.rate > 0 ~ 2008,
-    emp.var.rate <= 0 & emp.var.rate > -2 ~ 2009,
-    emp.var.rate <= -2 ~ 2010
-  )) %>%
-  mutate(year = as.factor(year)) %>%
-  mutate(across(where(is.character), as.factor)) %>%
-  select(-duration)
-
-# Alignment Factor Levels antara A dan B (hanya untuk kolom yang ada di kedua dataset)
-for(col in names(df_clean)) {
-  if(is.factor(df_clean[[col]]) && col %in% names(df_B_clean)) {
-    # Paksa level kategori di B agar sama persis dengan A
-    df_B_clean[[col]] <- factor(df_B_clean[[col]], levels = levels(df_clean[[col]]))
-  }
-}
-
-# Transformasi Dummy
-df_B_transformed <- as.data.frame(predict(dummies, newdata = df_B_clean, na.action = na.pass))
-
-# Ganti nilai NA hasil dari 'unknown' di matriks dummy menjadi 0
-df_B_transformed[is.na(df_B_transformed)] <- 0
-
-# Hapus kolom NZV jika ada
-if(exists("nzv_cols") && length(nzv_cols) > 0) {
-  df_B_transformed <- df_B_transformed[, -nzv_cols, drop = FALSE]
-}
-
-# apus kolom yang memiliki multikolinearitas
-if(exists("highlyCorDescr") && length(highlyCorDescr) > 0) {
-  df_B_transformed <- df_B_transformed[, -highlyCorDescr, drop = FALSE]
-}
-
-# PREDIKSI
-final_model <- models_list[[true_best_model]]
-pred_prob_B <- predict(final_model, newdata = df_B_transformed, type = "prob")[, "yes"]
-pred_class_B_custom <- ifelse(pred_prob_B >= true_best_th, "yes", "no")
-
-# Membuat dataframe baru hanya dengan kolom 'id' dan 'y_pred'
-df_submission <- data.frame(
-  id = 1:nrow(df_B),
-  y_pred = pred_class_B_custom
-)
-
-# Simpan Hasil Sesuai Format
+df_submission <- data.frame(id = seq_len(nrow(df_B)),
+                            y_pred = ifelse(prob_B >= thr[[model_terpilih]], "yes", "no"))
 write.csv(df_submission, "Hasil_Prediksi_Format_Submission.csv", row.names = FALSE)
-cat("\nFile 'Hasil_Prediksi_Format_Submission.csv' berhasil dibuat sesuai format tugas.\n")
+table(df_submission$y_pred)
+
+fitur <- setdiff(names(df_B), "y")
+beririsan <- sum(do.call(paste, c(df_B[fitur], sep = "|")) %in% do.call(paste, c(df[fitur], sep = "|")))
 ```
 
+# Keterbatasan
 
+- **Dataset B tidak independen dari Dataset A.** Sebanyak `r beririsan` dari `r nrow(df_B)` baris B memiliki nilai fitur yang sama persis dengan baris di A. Skor di Dataset B karena itu bisa lebih tinggi daripada performa pada nasabah yang benar-benar baru. Data uji di atas adalah ukuran yang lebih aman.
+- **Komposisi B berbeda dari A.** Nasabah dengan kampanye sebelumnya yang sukses berjumlah `r sprintf("%.1f%%", 100 * mean(df_B$poutcome == "success"))` di B dan `r sprintf("%.1f%%", 100 * mean(df$poutcome == "success"))` di A, sehingga proporsi prediksi "yes" di B lebih tinggi (`r sprintf("%.1f%%", 100 * mean(df_submission$y_pred == "yes"))`).
+- **Pembagian data bersifat acak**, bukan menurut waktu. Karena kondisi ekonomi berubah dari 2008 ke 2010, performa pada periode mendatang bisa berbeda.
