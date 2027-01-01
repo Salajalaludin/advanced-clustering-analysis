@@ -24,7 +24,12 @@ library(tidyverse) # Manipulasi data dan visualisasi
 library(corrplot) # Visualisasi matriks korelasi
 library(gridExtra) # Menampilkan beberapa plot dalam satu halaman
 
-df <- read.csv("dataset_A.csv", stringsAsFactors = FALSE)
+source("pulihkan_desimal.R")
+df <- baca_data_bank("dataset_A.csv")
+
+# Pembantu untuk menulis angka di narasi langsung dari data.
+persen <- function(x, digit = 1) sprintf(paste0("%.", digit, "f%%"), 100 * x)
+tingkat_yes <- function(baris) mean(df$y[baris] == "yes")
 ```
 
 - `tidyverse`: Digunakan sebagai framework utama untuk manipulasi data (`dplyr`) dan visualisasi statis (`ggplot2`).
@@ -35,15 +40,8 @@ df <- read.csv("dataset_A.csv", stringsAsFactors = FALSE)
 
 # DATA PREPARATION
 ```{r}
-# Menurunkan variabel Tahun berdasarkan rasio emp.var.rate (seperti Jupyter Nb)
-df <- df %>%
-  mutate(year = case_when(
-    emp.var.rate > 0 ~ "2008",
-    emp.var.rate <= 0 & emp.var.rate > -2 ~ "2009",
-    emp.var.rate <= -2 ~ "2010",
-    TRUE ~ "Unknown"
-  )) %>%
-  mutate(year = factor(year))
+# Tahun kampanye sudah ditambahkan oleh baca_data_bank()
+df <- df %>% mutate(year = factor(year))
 
 # Mengurutkan bulan kronologis
 month_levels <- c("mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
@@ -56,11 +54,15 @@ Data mentah melalui beberapa tahap transformasi agar siap dianalisis:
    
    Menggunakan dataset_A.csv sebagai basis utama karena memiliki label target y.
 
-2. Konstruksi Fitur Temporal (Year)
-   
-   Karena dataset tidak memiliki kolom tahun, kita melakukan ekstraksi fitur berdasarkan variabel emp.var.rate. Logikanya adalah mengikuti siklus ekonomi: nilai positif mencerminkan kondisi ekonomi awal (2008), dan nilai yang menurun drastis mencerminkan dampak krisis keuangan (2009-2010).
+2. Pemulihan Titik Desimal
 
-3. Ordering Categorical
+   Di file CSV, titik desimal pada `emp.var.rate`, `cons.price.idx`, `cons.conf.idx`, dan `nr.employed` hilang. Contohnya, 93.994 tersimpan sebagai `93994` dan 93.2 sebagai `932`. `baca_data_bank()` memulihkannya berdasarkan nilai asli di UCI Bank Marketing, tanpa mengubah file CSV.
+
+3. Konstruksi Fitur Temporal (Year)
+   
+   Dataset tidak memiliki kolom tahun. Setiap nilai `cons.price.idx` menandai tepat satu bulan kampanye, sehingga tahun ditentukan dari periode tersebut, mengikuti urutan kronologis data UCI (Mei 2008 - November 2010). Tahun tidak bisa ditentukan dari `emp.var.rate` saja karena nilai -1.8 muncul di 2009 dan 2010.
+
+4. Ordering Categorical
    
    Mengatur ulang level pada kolom month agar urutannya kronologis (Mar-Des), bukan berdasarkan abjad.
 
@@ -73,7 +75,7 @@ cat("\n=== Missing/Unknown Values ===\n")
 print(colSums(is.na(df) | df == "unknown"))
 ```
 
-Dataset ini merepresentasikan 41.188 kontak pelanggan (seperti yang terlihat pada total frekuensi target).
+Dataset A memuat `r format(nrow(df), big.mark = ".", decimal.mark = ",")` kontak pelanggan. Data asli UCI memuat 41.188 kontak; 4.117 kontak yang tidak ada di Dataset A seluruhnya berasal dari Mei 2008, sehingga volume bulan itu tampak lebih kecil daripada aslinya.
 
 - Atribut
   
@@ -88,7 +90,7 @@ Dataset ini merepresentasikan 41.188 kontak pelanggan (seperti yang terlihat pad
 # A. Bar chart Target 'y'
 p_target <- ggplot(df, aes(x = y, fill = y)) +
   geom_bar(color = "black", alpha = 0.8) +
-  geom_text(stat = 'count', aes(label = ..count..), vjust = -0.5) +
+  geom_text(stat = 'count', aes(label = after_stat(count)), vjust = -0.5) +
   labs(title = "Distribution of the Target (y)", x = "Term Deposit", y = "Count") +
   theme_minimal()
 print(p_target)
@@ -110,17 +112,17 @@ corrplot(cor_matrix, method = "color", type = "upper",
 
     - Insight
     
-      Hanya sekitar 11% nasabah yang sukses dikonversi. Hal ini menandakan bahwa model klasifikasi nantinya akan menghadapi tantangan imbalance data, sehingga metrik seperti F1-Score atau AUC-ROC akan lebih relevan dibandingkan sekadar Akurasi.
+      Hanya sekitar `r persen(tingkat_yes(TRUE), 0)` nasabah yang sukses dikonversi. Hal ini menandakan bahwa model klasifikasi nantinya akan menghadapi tantangan imbalance data, sehingga metrik seperti F1-Score atau AUC-ROC akan lebih relevan dibandingkan sekadar Akurasi.
 
 2. Berdasarkan heatmap korelasi (Image 2):
 
    - Multikolinearitas Makro
      
-     Terdapat korelasi yang sangat kuat (mendekati 1.0) antara euribor3m, emp.var.rate, dan nr.employed. Ini menunjukkan bahwa variabel-variabel ekonomi makro ini saling terkait erat.
+     Terdapat korelasi yang sangat kuat antara euribor3m dan emp.var.rate (`r round(cor_matrix["euribor3m", "emp.var.rate"], 2)`), serta euribor3m dan nr.employed (`r round(cor_matrix["euribor3m", "nr.employed"], 2)`). Ini menunjukkan bahwa variabel-variabel ekonomi makro ini saling terkait erat.
 
-   - Korelasi Target
+   - Riwayat Kontak
      
-     Variabel pdays dan previous menunjukkan hubungan dengan keberhasilan kampanye sebelumnya, mengindikasikan bahwa nasabah yang pernah dihubungi sebelumnya memiliki kecenderungan perilaku yang berbeda.
+     pdays dan previous berkorelasi negatif (`r round(cor_matrix["pdays", "previous"], 2)`). Ini wajar karena pdays = 999 berarti nasabah belum pernah dihubungi. Matriks ini hanya memuat fitur numerik, sehingga tidak menunjukkan hubungan dengan target y.
 
 # FEATURE ANALYSIS: MONTH & YEAR DYNAMICS
 ```{r}
@@ -154,11 +156,11 @@ Berdasarkan plot distribusi bulan per tahun (Image 3):
 
 - Volume vs Efektivitas
   
-  Bulan Mei (may) memiliki volume panggilan tertinggi, terutama di tahun 2008. Namun, jika dibandingkan dengan plot proporsi "YES", bulan dengan volume rendah seperti Maret (mar) dan Desember (dec) justru memiliki tingkat keberhasilan konversi yang jauh lebih tinggi.
+  Di Dataset A, volume terbesar ada di Juli 2008 (`r sum(df$year == 2008 & df$month == "jul")` kontak) dan Mei 2009 (`r sum(df$year == 2009 & df$month == "may")` kontak), dengan tingkat keberhasilan hanya `r persen(tingkat_yes(df$year == 2008 & df$month == "jul"))` dan `r persen(tingkat_yes(df$year == 2009 & df$month == "may"))`. Bulan bervolume kecil seperti Maret (`r persen(tingkat_yes(df$month == "mar"))`) dan Desember (`r persen(tingkat_yes(df$month == "dec"))`) jauh lebih berhasil.
 
-- Strategi Bank
+- Perubahan Antar-tahun
   
-  Terlihat pergeseran strategi dari tahun 2008 (panggilan masif namun kurang tertarget) menuju tahun 2010 (panggilan lebih sedikit namun lebih efektif).
+  Jumlah kontak turun dari `r sum(df$year == 2008)` (2008) menjadi `r sum(df$year == 2009)` (2009) dan `r sum(df$year == 2010)` (2010), sementara tingkat keberhasilannya naik dari `r persen(tingkat_yes(df$year == 2008))` menjadi `r persen(tingkat_yes(df$year == 2009))` dan `r persen(tingkat_yes(df$year == 2010))`. Data ini tidak menjelaskan penyebabnya: pemilihan nasabah, kondisi ekonomi, dan waktu kampanye berubah bersamaan.
 
 # ANALYSIS FOR ALL YEARS (2008, 2009, 2010)
 ```{r}
@@ -166,7 +168,7 @@ Berdasarkan plot distribusi bulan per tahun (Image 3):
 cat("\n=== Median Values of Numeric Columns Grouped by Year ===\n")
 median_by_year <- df %>%
   group_by(year) %>%
-  summarise(across(where(is.numeric), median, na.rm = TRUE))
+  summarise(across(where(is.numeric), median))
 print(as.data.frame(median_by_year))
 
 # B. Distributions of Categorical Columns Faceted for ALL YEARS (Job)
@@ -199,32 +201,38 @@ print(sort(cor_year, decreasing = TRUE))
 ```
 
 
+```{r, include=FALSE}
+med <- function(tahun, kolom) median_by_year[[kolom]][median_by_year$year == tahun]
+porsi <- function(pekerjaan, tahun) mean(df$job[df$year == tahun] == pekerjaan)
+```
+
 1. Dinamika Ekonomi Makro (2008-2010)
    
-   Tabel median menunjukkan perubahan drastis pada variabel ekonomi. Suku bunga Euribor 3 bulan (euribor3m) merosot tajam dari median 4.961 pada tahun 2008 menjadi hanya 1.268 pada tahun 2010. Hal ini sejalan dengan hasil korelasi numerik di mana euribor3m memiliki korelasi negatif yang sangat kuat (-0.978) terhadap variabel tahun. Ini membuktikan bahwa kampanye dilakukan dalam periode krisis ekonomi global di mana bank sentral menurunkan suku bunga secara agresif.
+   Median Euribor 3 bulan turun dari `r med(2008, "euribor3m")` (2008) menjadi `r med(2009, "euribor3m")` (2009) dan `r med(2010, "euribor3m")` (2010). Jadi penurunan terbesar terjadi antara 2008 dan 2009, sejalan dengan krisis keuangan global. Korelasi euribor3m dengan tahun adalah `r round(cor_year["euribor3m"], 3)`.
 
 2. Stabilitas Profil Nasabah
    
-   Meskipun kondisi ekonomi berubah total, profil demografi nasabah yang dihubungi (median age) relatif stabil di angka 36-39 tahun. Ini menunjukkan bahwa meskipun bank mengubah strategi pemilihan waktu dan kondisi ekonomi, target pasar inti mereka tetap pada kelompok usia produktif.
+   Median usia nasabah yang dihubungi relatif stabil, yaitu `r paste(median_by_year$age, collapse = ", ")` tahun pada 2008, 2009, dan 2010.
 
 3. Korelasi Fitur Numerik dengan Tahun
    
    - Korelasi Negatif Kuat
      
-     emp.var.rate (-0.971) dan euribor3m (-0.978) menunjukkan tren penurunan ekonomi yang absolut seiring berjalannya waktu kampanye.
+     nr.employed (`r round(cor_year["nr.employed"], 3)`), euribor3m (`r round(cor_year["euribor3m"], 3)`), dan emp.var.rate (`r round(cor_year["emp.var.rate"], 3)`) menurun seiring waktu. Untuk emp.var.rate, penurunannya tidak terus-menerus: median 2010 (`r med(2010, "emp.var.rate")`) sedikit di atas 2009 (`r med(2009, "emp.var.rate")`).
    
    - Korelasi Positif
-     previous (0.424) menunjukkan bahwa seiring bertambahnya tahun (ke 2010), bank lebih banyak menghubungi nasabah yang sudah pernah dihubungi sebelumnya (pengulangan kontak), yang kemungkinan besar berkaitan dengan strategi peningkatan efisiensi konversi.
 
-3. Berdasarkan plot distribusi pekerjaan
+     previous (`r round(cor_year["previous"], 3)`) menunjukkan bahwa nasabah yang pernah dihubungi sebelumnya makin banyak muncul pada tahun-tahun akhir.
+
+4. Berdasarkan plot distribusi pekerjaan
    
    - Segmen Utama
      
-     Pekerjaan admin., blue-collar, dan technician mendominasi basis data kontak di setiap tahun.
+     admin. dan technician termasuk kelompok terbesar di setiap tahun. Porsi blue-collar turun dari `r persen(porsi("blue-collar", 2008))` (2008) menjadi `r persen(porsi("blue-collar", 2010))` (2010).
 
    - Perubahan Target
      
-     Pada tahun 2010, terlihat bank mulai memberikan porsi lebih kepada kelompok retired (pensiunan) dan student (pelajar). Berdasarkan analisis lanjutan, kedua kelompok ini cenderung memiliki respons positif yang lebih tinggi terhadap produk deposito berjangka dibandingkan kelompok pekerja kerasul.
+     Porsi retired naik dari `r persen(porsi("retired", 2008))` menjadi `r persen(porsi("retired", 2010))`, dan student dari `r persen(porsi("student", 2008))` menjadi `r persen(porsi("student", 2010))`. Kedua kelompok ini juga memiliki tingkat keberhasilan tertinggi: student `r persen(tingkat_yes(df$job == "student"))` dan retired `r persen(tingkat_yes(df$job == "retired"))`, dibandingkan blue-collar `r persen(tingkat_yes(df$job == "blue-collar"))`.
 
 ```{r}
 # Membandingkan distribusi numerik terhadap output variabel target (y)
@@ -254,7 +262,7 @@ Berdasarkan visualisasi perbandingan fitur numerik terhadap variabel target y, d
 
    - Insight
      
-     Perbedaan antara kedua boxplot sangat mencolok. Nasabah yang akhirnya berlangganan (yes) memiliki median durasi panggilan yang jauh lebih tinggi dibandingkan nasabah yang menolak (no). Banyak pencilan (outliers) pada kategori "yes" menunjukkan bahwa komunikasi yang mendalam dan panjang sering kali diperlukan untuk mencapai kesepakatan.
+     Perbedaan antara kedua boxplot sangat mencolok. Nasabah yang akhirnya berlangganan (yes) memiliki median durasi panggilan `r median(df$duration[df$y == "yes"])` detik, dibandingkan `r median(df$duration[df$y == "no"])` detik pada nasabah yang menolak (no). Ini tidak berarti panggilan panjang menyebabkan kesepakatan; nasabah yang tertarik memang cenderung berbicara lebih lama.
 
    - Data Leakage
      
@@ -266,17 +274,17 @@ Berdasarkan visualisasi perbandingan fitur numerik terhadap variabel target y, d
    
    Berdasarkan eksplorasi data yang telah dilakukan terhadap kampanye pemasaran bank periode 2008-2010, dapat ditarik beberapa kesimpulan utama:
 
-   - Efektivitas Strategi Kampanye
+   - Efektivitas Kampanye
      
-     Terdapat pergeseran strategi dari kuantitas (volume telepon tinggi pada Mei 2008) menuju kualitas. Meskipun volume panggilan menurun di tahun 2010, rasio keberhasilan (Success Proportion) justru meningkat secara signifikan pada bulan-bulan tertentu seperti Maret, September, dan Desember.
+     Jumlah kontak menurun setiap tahun, sedangkan tingkat keberhasilan naik dari `r persen(tingkat_yes(df$year == 2008))` (2008) menjadi `r persen(tingkat_yes(df$year == 2010))` (2010).
 
-   - Pengaruh Faktor Makroekonomi
+   - Hubungan dengan Faktor Makroekonomi
      
-     Kondisi ekonomi eksternal memainkan peran vital. Penurunan drastis suku bunga Euribor 3M (dari median 4.9% ke 1.2%) berkorelasi kuat dengan perubahan perilaku nasabah dalam mengambil produk deposito berjangka.
+     Kenaikan tingkat keberhasilan terjadi bersamaan dengan turunnya Euribor 3 bulan (median `r med(2008, "euribor3m")` ke `r med(2010, "euribor3m")`). Hubungan ini bersifat korelasi; data ini tidak bisa memisahkan pengaruh suku bunga dari perubahan strategi kampanye.
 
    - Segmentasi Nasabah Potensial
      
-     Kelompok pekerjaan student (pelajar) dan retired (pensiunan) menunjukkan respons positif yang lebih konsisten dibandingkan kelompok pekerja kerah biru (blue-collar), meskipun jumlah mereka dalam dataset jauh lebih sedikit.
+     Kelompok pekerjaan student (pelajar) dan retired (pensiunan) memiliki tingkat keberhasilan lebih tinggi dibandingkan kelompok pekerja kerah biru (blue-collar), meskipun jumlah mereka dalam dataset jauh lebih sedikit.
 
    - Anomali Fitur Duration
     
@@ -288,11 +296,11 @@ Berdasarkan visualisasi perbandingan fitur numerik terhadap variabel target y, d
    
    - Penyelesaian Data Imbalance
     
-     Mengingat rasio "YES" hanya ~11%, model klasifikasi akan cenderung bias. Rekomendasi menggunakan teknik resampling seperti SMOTE (Synthetic Minority Over-sampling Technique) atau penyesuaian class weight pada algoritma.
+     Mengingat rasio "YES" hanya `r persen(tingkat_yes(TRUE), 0)`, model klasifikasi akan cenderung bias. Rekomendasi menggunakan teknik resampling seperti SMOTE (Synthetic Minority Over-sampling Technique) atau penyesuaian class weight pada algoritma.
    
    - Penanganan Data Leakage
      
-     Wajib menghapus fitur duration sebelum proses training. Menggunakan durasi dalam model prediksi akan menyebabkan akurasi semu (overfitting) yang tidak berguna dalam implementasi nyata.
+     Wajib menghapus fitur duration sebelum proses training. Menggunakan durasi dalam model prediksi akan menghasilkan skor semu (data leakage) yang tidak berguna dalam implementasi nyata.
    
    - Feature Engineering
      
@@ -306,7 +314,7 @@ Berdasarkan visualisasi perbandingan fitur numerik terhadap variabel target y, d
    
    - Optimalisasi Waktu Kampanye
    
-     Memfokuskan anggaran pemasaran pada bulan-bulan dengan rasio keberhasilan tinggi (Maret, September, Oktober, Desember) daripada melakukan kampanye masif di bulan Mei.
+     Maret, September, Oktober, dan Desember memiliki tingkat keberhasilan tinggi, tetapi volumenya kecil dan sebagian besar terjadi di 2009-2010. Sebelum anggaran dipindahkan ke bulan-bulan ini, efeknya perlu diuji lewat eksperimen kampanye.
 
    - Targeting Berbasis Profil
      Meningkatkan pendekatan personal kepada segmen pensiunan dan pelajar, serta mengevaluasi kembali skema penawaran untuk segmen pekerja kerah biru yang memiliki tingkat penolakan tinggi.
